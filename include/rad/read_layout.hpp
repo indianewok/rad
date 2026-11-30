@@ -1225,10 +1225,6 @@ public:
                         if (std::find(hmm_cols.begin(), hmm_cols.end(), col.first) == hmm_cols.end())
                             hmm_cols.push_back(col.first);
                 std::sort(hmm_cols.begin(), hmm_cols.end());
-                for (const auto& row : hmm_cells)
-                    if (by_id().find(row.first) == by_id().end())
-                        std::cerr << "[concat_hmm] WARNING: hmm_* row '" << row.first
-                                  << "' has no layout element; not written\n";
             }
             align_file << "id,primary_start,primary_stop,secondary_start,secondary_stop,"
                 << "misalign_lower,misalign_mean,misalign_upper,"
@@ -1292,6 +1288,19 @@ public:
                     }
                 }
                 align_file << "\n";
+            }
+            // Mirrored anchors and poly-tail states need not be explicit
+            // layout elements. Preserve their calibrated emissions as rows
+            // with no positional fields; they do not create layout elements.
+            for (const auto& row : hmm_cells) {
+                if (by_id().find(row.first) != by_id().end()) continue;
+                align_file << row.first << std::string(15, ',');
+                for (const auto& col : hmm_cols) {
+                    align_file << ',';
+                    const auto cell = row.second.find(col);
+                    if (cell != row.second.end()) align_file << cell->second;
+                }
+                align_file << '\n';
             }
         }
     }
@@ -1497,14 +1506,6 @@ public:
         // iterate rows
         for (auto &row : reader) {
             std::string id = row["id"].get<std::string>();
-            // find the corresponding element from the layout
-            auto element_it = by_id().find(id);
-            if (element_it == by_id().end()) {
-                if (verbose) {
-                    std::cout << "[pos_map] skipping unknown id: " << id << "\n";
-                }
-                continue;
-            }
             for (const auto& col : hmm_cols) {
                 try {
                     auto field = row[col];
@@ -1516,6 +1517,14 @@ public:
                 }
             }
 
+            // find the corresponding element from the layout
+            auto element_it = by_id().find(id);
+            if (element_it == by_id().end()) {
+                if (verbose) {
+                    std::cout << "[pos_map] skipping unknown id: " << id << "\n";
+                }
+                continue;
+            }
             // only proceed if we have a non-empty primary_start
             const std::string &ps = row["primary_start"].get<std::string>();
             if (!ps.empty()) {
@@ -1627,7 +1636,11 @@ public:
         }
     }
 
-    void load_wl(std::optional<std::string> wl_path,std::optional<int> mut, bool verbose, int nthreads) {
+    void load_wl(std::optional<std::string> wl_path, std::optional<int> mut,
+                 bool verbose, int nthreads,
+                 const std::optional<std::string>& typed_global = std::nullopt,
+                 const std::optional<std::string>& typed_true = std::nullopt) {
+        const bool typed = typed_global.has_value() || typed_true.has_value();
         using namespace std::chrono;
         auto t0 = high_resolution_clock::now();
 
@@ -1685,7 +1698,7 @@ public:
             mask_csv_path = resolved;
         }
         if (masked_group) {
-            if (wl_path) {
+            if (wl_path || typed) {
                 throw std::runtime_error("A whitelist override cannot be combined with a declared joint spatial mask");
             }
             if (joint_groups.size() != 1 || joint_groups[*masked_group].size() != 2) {
@@ -1719,15 +1732,30 @@ public:
                 default_length = *lit->expected_length;
             }
 
-            // resolve the on-disk path--BUG HERE--ELEM.WHITELIST_PATH CAN BE EMPTY
             std::string spec = wl_path ? wl_path.value() : elem.whitelist_path;
             if (!wl_path && joint_axis_specs.count(key)) spec = joint_axis_specs.at(key);
-            if(spec.empty() || spec == "" || elem.whitelist_path.empty() && wl_path){
-                std::cout << "'[load_wl] No whitelist path provided for " << elem.class_id << "\n";
+            if (!typed && spec.empty()) {
+                throw std::invalid_argument(
+                    "No whitelist was provided for barcode element " +
+                    elem.class_id);
             }
 
-            std::string path = whitelist_utils::kit_to_path(spec);
-            std::cout << "[load_wl] [" << elem.class_id << "] [" << spec << "] @ "<< path<<"\n";
+            std::string path;
+            if (typed) {
+                // Length-prefix the role-bearing specifications so distinct
+                // pairs cannot alias in the shared whitelist pool.
+                const std::string global = typed_global.value_or("");
+                const std::string truth = typed_true.value_or("");
+                path = "typed:" + std::to_string(default_length) + ":g" +
+                       std::to_string(global.size()) + ":" + global + ":t" +
+                       std::to_string(truth.size()) + ":" + truth;
+                spec = "global=" + (global.empty() ? "[none]" : global) +
+                       ", custom=" + (truth.empty() ? "[none]" : truth);
+            } else {
+                path = whitelist_utils::kit_to_path(spec);
+            }
+            std::cout << "[load_wl] [" << elem.class_id << "] [" << spec
+                      << "] @ " << path << "\n";
 
             // import into the pool if not already
             // Isolate masked axes from other elements that reuse their catalog.
@@ -1739,7 +1767,9 @@ public:
                 auto t1 = high_resolution_clock::now();
                 memory_utils::get_rss();
                 // import & possibly generate mismatches
-                whitelist::wl_entry entry = wl_map.import_whitelist(spec, verbose, default_length);
+                whitelist::wl_entry entry = typed
+                    ? wl_map.import_whitelist_typed(typed_global, typed_true, verbose, default_length)
+                    : wl_map.import_whitelist(spec, verbose, default_length);
                 // hardcoded whitelist size limit for entry so that we don't generate too many mismatches
                 memory_utils::get_rss();
                 // For large true whitelists, pre-build a 3-part seed index and skip mismatch expansion.
@@ -3023,16 +3053,6 @@ public:
     ) {
         prune_similar_reverse_adapters(layout);
 
-        // --concat-hmm: calibrate the HMM in the same pass, on the first min_reads reads.
-        std::unique_ptr<concat_hmm_cal> hmm_cal;
-        if (calibrate_concat_hmm) {
-            try {
-                hmm_cal = std::make_unique<concat_hmm_cal>(layout, num_threads);
-            } catch (const std::exception& ex) {
-                std::cerr << "[concat_hmm] WARNING: no HMM for this layout (" << ex.what() << ")\n";
-            }
-        }
-
         size_t forward_count = 0;
         size_t reverse_count = 0;
         size_t total_reads_processed = 0;
@@ -3050,7 +3070,6 @@ public:
                 misalignment_stats,
                 total_reads_processed
             );
-            if (hmm_cal) hmm_cal->add_chunk(chunk, min_reads);
             // Print progress and current misalignment thresholds.
             std::cout <<
             "\r[misalignment_stats] Processed " << total_reads_processed <<
@@ -3131,12 +3150,15 @@ public:
         for (const auto& [id, n] : n_chance) std::cout << " " << id << "=" << n;
         std::cout << "\n";
 
-        if (hmm_cal) hmm_cal->finish(layout);
         
         // Write final results
         write_perfect_matches(keep_perf_matches);
         update_read_layout(layout, adapter_stats, misalignment_stats);
         layout.generate_position_mapping();
+        // Calibrate against the final topology after unobserved adapters are pruned.
+        if (calibrate_concat_hmm) {
+            concat_hmm_cal::calibrate_from_fastq(fastq_path, layout, num_threads, min_reads);
+        }
     }
 
 private:

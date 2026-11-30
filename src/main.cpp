@@ -1454,11 +1454,6 @@ static bool write_demux_run_log(
 struct AutoWhitelistResult {
   std::string detected_path;
   std::string reference_spec;
-
-  std::string demux_spec() const {
-    return reference_spec.empty() ? detected_path
-                                  : reference_spec + ":" + detected_path;
-  }
 };
 
 // Returns the reference/list pair required by demux. Throws on any layout it
@@ -1705,7 +1700,7 @@ public:
       }
       struct sigaction ignore {};
       ignore.sa_handler = SIG_IGN;
-      ::sigemptyset(&ignore.sa_mask);
+      sigemptyset(&ignore.sa_mask);
       if (::sigaction(SIGPIPE, &ignore, &old_sigpipe_) != 0)
         throw std::system_error(errno, std::generic_category(), "configure stdout pipe handling");
       sigpipe_changed_ = true;
@@ -1961,6 +1956,14 @@ int cmd_demux(int argc, char *argv[]) {
     return 1;
   }
 
+  if (!custom_kit.empty() && !global_whitelist_path.empty()) {
+    std::cerr << "[ERROR] --kit and --global-whitelist are alternatives\n";
+    return 1;
+  }
+  if (auto_whitelist && !custom_whitelist_path.empty()) {
+    std::cerr << "[ERROR] --auto-wl and --custom-whitelist are alternatives\n";
+    return 1;
+  }
   if (auto_whitelist && (!std::isfinite(scan_max_error) || scan_max_error < 0.0)) {
     std::cerr << "[ERROR] --scan-max-error must be a non-negative number\n";
     return 1;
@@ -2270,10 +2273,9 @@ int cmd_demux(int argc, char *argv[]) {
     // Whitelist loading
     std::string kit_or_wl =
         custom_kit.empty() ? global_whitelist_path : custom_kit;
-    std::optional<std::string> whitelist_path;
-    if (!kit_or_wl.empty() && !custom_whitelist_path.empty()) {
-      whitelist_path = kit_or_wl + ":" + custom_whitelist_path;
-    }
+    const auto optional_path = [](const std::string& value) -> std::optional<std::string> {
+      return value.empty() ? std::nullopt : std::optional<std::string>(value);
+    };
 
     // --auto-wl: run scan-wl internally, retaining its validation reference as
     // the global catalog and using the detected barcode list as true cells.
@@ -2289,7 +2291,6 @@ int cmd_demux(int argc, char *argv[]) {
     }
 
     if (auto_wl) {
-      const std::string auto_wl_spec = auto_wl->demux_spec();
       if (verbose) {
         std::cout
             << "[main] Loading auto-whitelist pair for demux\n"
@@ -2299,15 +2300,11 @@ int cmd_demux(int argc, char *argv[]) {
             << "\n"
             << "  true barcodes    : " << auto_wl->detected_path << "\n";
       }
-      read_layout.load_wl(auto_wl_spec, wl_mut, verbose, nthreads);
-    } else if (whitelist_path) {
-      if (verbose)
-        std::cout << "[main] Loading custom kit & whitelist...\n";
-      read_layout.load_wl(whitelist_path.value(), wl_mut, verbose, nthreads);
-    } else if (!custom_kit.empty()) {
-      if (verbose)
-        std::cout << "[main] Loading kit whitelist (overriding layout default)...\n";
-      read_layout.load_wl(custom_kit, wl_mut, verbose, nthreads);
+      read_layout.load_wl(std::nullopt, wl_mut, verbose, nthreads,
+                          optional_path(auto_wl->reference_spec), auto_wl->detected_path);
+    } else if (!kit_or_wl.empty() || !custom_whitelist_path.empty()) {
+      read_layout.load_wl(std::nullopt, wl_mut, verbose, nthreads,
+                          optional_path(kit_or_wl), optional_path(custom_whitelist_path));
     } else {
       if (verbose)
         std::cout << "[main] Loading all whitelists...\n";

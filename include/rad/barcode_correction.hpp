@@ -1523,6 +1523,43 @@ class whitelist {
  * an arbitrary threshold for the number of true barcodes to be kept because ideally after a certain size of barcodes
  * you really just want to treat them both the same way
  */
+    wl_entry import_whitelist_typed(
+        const std::optional<std::string>& global_spec,
+        const std::optional<std::string>& true_spec,
+        bool verbose,
+        uint16_t default_length = 16) {
+        if (!global_spec && !true_spec) {
+            throw std::invalid_argument(
+                "typed whitelist import requires a global or custom whitelist");
+        }
+
+        // Explicit roles are authoritative even for small global lists. Load
+        // into resident tables directly to avoid a second catalog-sized set.
+        wl_entry out;
+        if (true_spec) {
+            stream_barcodes(*true_spec, default_length, verbose, [&](const int64_seq& sequence) {
+                barcode_entry entry;
+                entry.barcode = sequence;
+                out.true_bcs.emplace(sequence, std::move(entry));
+            });
+            if (out.true_bcs.empty())
+                throw std::invalid_argument("custom whitelist contains no valid barcodes: " + *true_spec);
+        }
+        if (global_spec) {
+            bool parsed_any = false;
+            stream_barcodes(*global_spec, default_length, verbose, [&](const int64_seq& sequence) {
+                parsed_any = true;
+                if (out.true_bcs.check_wl_for(sequence)) return;
+                barcode_entry entry;
+                entry.barcode = sequence;
+                out.global_bcs.emplace(sequence, std::move(entry));
+            });
+            if (!parsed_any)
+                throw std::invalid_argument("global whitelist contains no valid barcodes: " + *global_spec);
+        }
+        return out;
+    }
+
     wl_entry import_whitelist(std::string const &field, bool verbose, uint16_t default_length = 16) {
         if(verbose) std::cout << "[import_whitelist] Importing whitelist from " << field << "\n";
         // split into 1 or 2 specs

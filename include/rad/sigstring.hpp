@@ -834,13 +834,32 @@ namespace barcode_correction {
     /// Half-width of the expanded barcode window; also the edit distance of the global-list checks.
     constexpr int expanded_window_pad = 4;
 
-    /// The match end is reported in the longer sequence, so only a query longer than `winner` gives a position.
-    inline void locate_winner(bc_position* pos, const int64_seq& query, const int64_seq& winner, int max_dist) {
-        if (!pos || query.length <= winner.length) return;
+    // A correction window may contain 64 barcode bases plus eight flanks.
+    // Use Edlib only for that bounded overflow; ordinary packed matching keeps
+    // its existing fast path and tie rules.
+    inline int barcode_distance(const int64_seq& query, const int64_seq& winner,
+                                int max_dist, const std::string* expanded_query = nullptr,
+                                int* match_end = nullptr, int* match_n = nullptr) {
+        if (!expanded_query)
+            return mutation_tools::int64_lvdist(query, winner, max_dist, match_end, match_n);
+        if (!winner.is_valid() || expanded_query->find_first_not_of("ACGT") != std::string::npos)
+            return -1;
+        const auto target = winner.bits_to_sequence();
+        auto result = edlibAlign(target.data(), static_cast<int>(target.size()),
+                                 expanded_query->data(), static_cast<int>(expanded_query->size()),
+                                 edlibNewAlignConfig(max_dist, EDLIB_MODE_HW, EDLIB_TASK_LOC, nullptr, 0));
+        const int distance = result.status == EDLIB_STATUS_OK ? result.editDistance : -1;
+        if (match_end) *match_end = distance >= 0 && result.numLocations ? result.endLocations[0] : -1;
+        if (match_n) *match_n = distance >= 0 ? result.numLocations : 0;
+        edlibFreeAlignResult(result);
+        return distance;
+    }
+    inline void locate_winner(bc_position* pos, const int64_seq& query, const int64_seq& winner,
+                              int max_dist, const std::string* expanded_query = nullptr) {
+        if (!pos || (!expanded_query && query.length <= winner.length)) return;
         int match_end = -1, match_n = 0;
-        if (mutation_tools::int64_lvdist(query, winner, max_dist, &match_end, &match_n) >= 0) {
+        if (barcode_distance(query, winner, max_dist, expanded_query, &match_end, &match_n) >= 0)
             pos->set_from_match(match_end, match_n);
-        }
     }
 
     /**
@@ -928,9 +947,13 @@ namespace barcode_correction {
     std::pair<std::optional<int64_seq>, std::optional<int>>
     resolve_multiple_hits_simple(const int64_seq& query, const std::unordered_set<int64_seq>& candidates,
         int max_dist, bool verbose, const std::string& wl_type, const whitelist::wl_entry* wl = nullptr,
-        bc_position* pos = nullptr
+        bc_position* pos = nullptr, const std::string* expanded_query = nullptr
     ) {
-        auto sorted = mutation_tools::int64_lvdist(query, candidates, max_dist);
+        std::map<int, std::unordered_set<int64_seq>> sorted;
+        for (const auto& candidate : candidates) {
+            const int distance = barcode_distance(query, candidate, max_dist, expanded_query);
+            if (distance >= 0) sorted[distance].insert(candidate);
+        }
         if (sorted.empty()) return {std::nullopt, std::nullopt};
 
         // Find candidates with raw_count > 0 at lowest edit distance
@@ -954,7 +977,7 @@ namespace barcode_correction {
             if (valid_candidates.size() == 1) {
                 if (verbose) std::cout << "Winner: unique candidate at distance " << edit_dist << "\n";
                 if(passes_quality_check(valid_candidates[0], wl, wl_type, "offensive", verbose)) {
-                    locate_winner(pos, query, valid_candidates[0], max_dist);
+                    locate_winner(pos, query, valid_candidates[0], max_dist, expanded_query);
                     return {valid_candidates[0], edit_dist};
                 } else {
                     if (verbose) std::cout << "Quality check failed for candidate, rejecting\n";
@@ -992,7 +1015,7 @@ namespace barcode_correction {
     template <class Candidates>
     std::optional<int64_seq> check_against_wl(const int64_seq& bc, const Candidates& candidates,
         const std::string& whitelist_type, int max_dist, bool verbose, const std::string& mode, const whitelist::wl_entry* wl = nullptr,
-        bc_position* pos = nullptr
+        bc_position* pos = nullptr, const std::string* expanded_query = nullptr
     ) {
 
 
@@ -1030,7 +1053,7 @@ namespace barcode_correction {
                     std::cout << oss.str();
                 }
             }
-            int res = mutation_tools::int64_lvdist(bc, putative_candidate, max_dist);
+            int res = barcode_distance(bc, putative_candidate, max_dist, expanded_query);
             if (res >= 0) {
                 // Quality check
                 if (passes_quality_check(putative_candidate, wl, whitelist_type, mode, verbose)) {
@@ -1044,7 +1067,7 @@ namespace barcode_correction {
                             std::cout << oss.str();
                         }
                     }
-                    locate_winner(pos, bc, putative_candidate, max_dist);
+                    locate_winner(pos, bc, putative_candidate, max_dist, expanded_query);
                     return putative_candidate;
                 } else {
                     if (verbose) {
@@ -1062,7 +1085,7 @@ namespace barcode_correction {
             }
         } else if (matched.size() > 1) {
             // Multiple candidates case - use enhanced resolution
-            auto [resolved, min_dist] = resolve_multiple_hits_simple(bc, matched, max_dist, verbose, whitelist_type, wl, pos);
+            auto [resolved, min_dist] = resolve_multiple_hits_simple(bc, matched, max_dist, verbose, whitelist_type, wl, pos, expanded_query);
             if (resolved.has_value()) {
                 if (passes_quality_check(resolved.value(), wl, whitelist_type, mode, verbose)) {
                     if (verbose) {
@@ -1111,11 +1134,11 @@ namespace barcode_correction {
  */ 
     std::optional<int64_seq> exhaustive_check_against_wl(const int64_seq& bc, const std::string& whitelist_type,
         int max_dist,bool verbose, const std::string& mode, const whitelist::wl_entry* wl = nullptr,
-        bc_position* pos = nullptr
+        bc_position* pos = nullptr, const std::string* expanded_query = nullptr
     ) {
         // Part-table prefilter: gives the same match set as the full loop below.
         const whitelist::wl_entry::part_idx* parts = nullptr;
-        if (whitelist_type == "true" && wl->true_parts.covers(max_dist, wl->true_bcs.unique_val_size())) {
+        if (!expanded_query && whitelist_type == "true" && wl->true_parts.covers(max_dist, wl->true_bcs.unique_val_size())) {
             parts = &wl->true_parts;
         }
         auto matches = wl->with_wl(whitelist_type, [&](const auto& typed_wl) {
@@ -1138,7 +1161,7 @@ namespace barcode_correction {
             auto unique_entries = typed_wl.get_unique_entries();
             for (const auto entry : unique_entries) {
                 const auto barcode = entry.barcode();
-                int res = mutation_tools::int64_lvdist(bc, barcode, max_dist);
+                int res = barcode_distance(bc, barcode, max_dist, expanded_query);
                 if (res >= 0) {
                     match.emplace_back(barcode, res);
                 }
@@ -1197,7 +1220,7 @@ namespace barcode_correction {
                         std::cout << oss.str();
                     }
                 }
-                locate_winner(pos, bc, candidate, max_dist);
+                locate_winner(pos, bc, candidate, max_dist, expanded_query);
                 return candidate;
             } else {
                 if (verbose) {
@@ -1251,7 +1274,7 @@ namespace barcode_correction {
                             std::cout << oss.str();
                         }
                     }
-                    locate_winner(pos, bc, best_candidate, max_dist);
+                    locate_winner(pos, bc, best_candidate, max_dist, expanded_query);
                     return best_candidate;
                 } else {
                     if (verbose) {
@@ -1433,9 +1456,16 @@ namespace barcode_correction {
         }
     }
 
-    int64_seq exp_bc;
-    exp_bc.sequence_to_bits(expanded_seq);
-    auto true_result = exhaustive_check_against_wl(exp_bc, "true", 2, verbose, mode, &wl, pos);
+    // int64_seq intentionally stores at most 64 bases.  The expanded search
+    // window may be wider (the barcode plus flanking padding), so retain the
+    // original packed barcode for the exhaustive scorer when that happens.
+    // Sliding k-mers above still examine every barcode-sized window.
+    int64_seq exhaustive_query = original_barcode;
+    if (expanded_seq.size() <= 64) {
+        exhaustive_query.sequence_to_bits(expanded_seq);
+    }
+    auto true_result = exhaustive_check_against_wl(
+        exhaustive_query, "true", 2, verbose, mode, &wl, pos, expanded_seq.size() > 64 ? &expanded_seq : nullptr);
     if (true_result.has_value()) {
         if (verbose) {
             #pragma omp critical
@@ -1483,12 +1513,19 @@ namespace barcode_correction {
             raw = seq_utils::revcomp(raw);
         }
 
-        int64_seq bc, rc_bc, exp_bc, exp_rcbc;
+        int64_seq bc, rc_bc;
 
         bc.sequence_to_bits(raw);
         rc_bc.sequence_to_bits(seq_utils::revcomp(raw));
-        exp_bc.sequence_to_bits(expanded_seq);
-        exp_rcbc.sequence_to_bits(seq_utils::revcomp(expanded_seq));
+
+        // Keep the padded region only when it fits the packed barcode
+        // representation.  For a 57-64 base barcode, padding can make this
+        // window wider than 64 bases; the fuzzy k-mer pass still scans that
+        // full string, while packed fallback comparisons use the barcode.
+        int64_seq correction_query = bc;
+        if (expanded_seq.size() <= 64) {
+            correction_query.sequence_to_bits(expanded_seq);
+        }
 
         int bc_len = static_cast<int>(bc.length);
         int hp_threshold = std::max(4, static_cast<int>(bc_len * 0.4)); // 40% of barcode length, minimum 4
@@ -1731,12 +1768,12 @@ namespace barcode_correction {
         const auto check_true_mutations = [&]() -> std::optional<int64_seq> {
             if (wl.true_bcs.empty()) return std::nullopt;
             auto muts = mutation_tools::generate_mutated_barcodes(bc, mut_dist);
-            return check_against_wl(exp_bc, muts, "true", 2, verbose, mode, &wl, pos);
+            return check_against_wl(correction_query, muts, "true", 2, verbose, mode, &wl, pos, expanded_seq.size() > 64 ? &expanded_seq : nullptr);
         };
         const auto check_global_mutations = [&]() -> std::optional<int64_seq> {
             if (wl.global_bcs.empty()) return std::nullopt;
             auto global_muts = mutation_tools::generate_lv_candidates(bc, mut_dist, wl.global_bcs.length_mask());
-            return check_against_wl(exp_bc, global_muts, "global", max_dist, verbose, mode, &wl, pos);
+            return check_against_wl(correction_query, global_muts, "global", max_dist, verbose, mode, &wl, pos, expanded_seq.size() > 64 ? &expanded_seq : nullptr);
         };
         if(mode == "defensive"){
             auto global_result = check_global_mutations();
@@ -1818,25 +1855,19 @@ namespace barcode_correction {
         auto result = correct_barcode_lookup(elem, layout, full_read, expanded_seq, verbose, mut_dist, mode, pos);
         if (!pos || !result.has_value()) return result;
 
-        // an exact copy of the barcode in the window overrides the lookup's position
-        int64_seq exp_bc;
-        exp_bc.sequence_to_bits(expanded_seq);
-        const int W = exp_bc.length;
-        const int L = result->length;
-        if (exp_bc.is_valid() && result->is_valid() && W >= L) {
-            int copies = 0, copy_end = -1;
-            for (int i = 0; i + L <= W; ++i) {
-                if (exp_bc.slice(i, L) == *result) {
-                    ++copies;
-                    copy_end = i + L - 1;
-                }
-            }
-            if (copies >= 1) {
-                pos->set_from_match(copy_end, copies);
-            } else if (pos->kind == bc_position::located && pos->end == W - 1) {
-                pos->kind = bc_position::clipped;
-            }
+        // Search the full string: a 64-base barcode plus padding can exceed
+        // the packed representation without exceeding the supported barcode length.
+        const int W = static_cast<int>(expanded_seq.size());
+        const std::string winner = result->bits_to_sequence();
+        int copies = 0, copy_end = -1;
+        for (size_t found = expanded_seq.find(winner); found != std::string::npos;
+             found = expanded_seq.find(winner, found + 1)) {
+            ++copies;
+            copy_end = static_cast<int>(found + winner.size() - 1);
         }
+        if (copies >= 1) pos->set_from_match(copy_end, copies);
+        else if (pos->kind == bc_position::located && pos->end == W - 1)
+            pos->kind = bc_position::clipped;
         if (pos->kind == bc_position::located) {
             const int window_first = reverse ? (win_hi - elem.position.second) : (elem.position.first - win_lo);
             const int window_last = window_first + (elem.position.second - elem.position.first);
@@ -4520,6 +4551,22 @@ public:
                                                     additional_hits ? &candidates : nullptr,
                                                     1, -1, true,
                                                     at_read_start, at_read_end);
+        // Forward elements are visited before their reverse counterparts.
+        // Do not let an imperfect hit mask an exact opposite-strand adapter at
+        // the same locus; otherwise the later read boundary falls back to a
+        // barcode/UMI and can retain adapter sequence in the written cDNA.
+        if (result.success && result.edit_distance > 0 && result.positions.size() == 1 &&
+            exact_opposite_at_locus(*it, layout, read, result.positions.front(), max_distance)) {
+            result.success = false;
+            result.positions.clear();
+        }
+        if (candidates.edit_distance > 0) {
+            candidates.positions.erase(std::remove_if(candidates.positions.begin(), candidates.positions.end(),
+                [&](const auto& position) {
+                    return exact_opposite_at_locus(*it, layout, read, position, max_distance);
+                }), candidates.positions.end());
+            if (candidates.positions.empty()) candidates.success = false;
+        }
         if (!result.success && result.edit_distance >= 0 &&
             result.edit_distance <= max_distance && result.positions.size() == 1 &&
             ((result.query_clip_left > 0) != (result.query_clip_right > 0))) {
@@ -4620,6 +4667,35 @@ public:
             align_static_in_windows(*poly, read, mutable_seq, *restrict_to, aligner, verbose);
         for (const auto& rq : spacer_retries)
             retry_at_spacer_offset(*rq.first, rq.second, read, mutable_seq, *restrict_to, aligner, verbose);
+    }
+
+    static bool exact_opposite_at_locus(const ReadElement& element, const ReadLayout& layout,
+                                        const read_streaming::sequence& read,
+                                        const std::pair<int, int>& position, int max_distance) {
+        if (max_distance <= 0 || element.seq.empty() ||
+            element.seq.find_first_not_of("ACGT") != std::string::npos) return false;
+        const std::string opposite = seq_utils::revcomp(element.seq);
+        bool has_counterpart = false;
+        for (const auto& other : layout.by_type()) {
+            if (other.type == "static" && other.direction != element.direction &&
+                other.global_class == element.global_class && other.seq == opposite) {
+                has_counterpart = true;
+                break;
+            }
+        }
+        if (!has_counterpart) return false;
+        const size_t first = static_cast<size_t>(std::max(0, position.first - 1 - max_distance));
+        for (size_t start = read.seq.find(opposite, first); start != std::string::npos;
+             start = read.seq.find(opposite, start + 1)) {
+            const int left = static_cast<int>(start) + 1;
+            if (left > position.first + max_distance) break;
+            const int right = static_cast<int>(start + opposite.size());
+            // Both boundaries must describe the same locus. An independent
+            // forward repeat elsewhere in the read must still be retained.
+            if (left <= position.second && right >= position.first &&
+                std::abs(right - position.second) <= max_distance) return true;
+        }
+        return false;
     }
 
     bool has_exact_molecular_boundary(const static_alignments& partial,

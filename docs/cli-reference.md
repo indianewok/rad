@@ -107,7 +107,9 @@ Required:
 Common options:
 
 - `-n, --barcode-length` (default `16`) — bases to extract after the adapter
-- `-e, --max-error` (default `0.3`) — adapter max edit-distance ratio
+- `-e, --max-error` (default `0.3`) — adapter max edit-distance ratio. RAD
+  extracts the complete barcode window next to the aligned adapter boundary.
+  Set the ratio to `0` to require an exact match.
 - `-w, --whitelist` — reference kit key or path to validate against (optional)
 - `-l, --left-margin` / `-r, --right-margin` (default `0`) — extra bases each side
 - `-m, --max-reads` (default all), `-k, --chunk-size` (default `10000`), `-t, --threads`
@@ -187,9 +189,11 @@ Required:
 
 Whitelist/correction knobs:
 
-- `-k, --kit`
-- `-g, --global-whitelist`
-- `-c, --custom-whitelist`
+- `-k, --kit` or `-g, --global-whitelist` — supply the global catalog by
+  kit key or by file, respectively.
+- `-c, --custom-whitelist` — supply the sample's true-cell whitelist.
+  Use it alone or together with the global catalog. With `--auto-wl`, RAD
+  generates this whitelist instead.
 - `-R, --bc-correction-mode` (`offensive` default, or `defensive`)
 - `--joint-bc-mode` (`default` permissive, or `strict` = every barcode in a joint/split kit must pass)
 - `-M, --whitelist-mutation` (default `2`)

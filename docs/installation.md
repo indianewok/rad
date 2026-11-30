@@ -97,7 +97,7 @@ This just prints how RAD will interpret the reads; nothing is written. (For a cu
 build/rad demux -l sctagger -q test.fq.gz -d run -o demo -t 4
 ```
 
-This writes `run/demo.fq.gz` with corrected `CB:Z` (cell barcode) and `UB:Z` (UMI) tags in each header. On this dataset you should see **~33,700 reads pass** the filter — if you do, everything is working. The run takes **~20 seconds** on a modern desktop (Apple M2 Max, `-t 4`).
+This writes `run/demo.fq.gz` with corrected `CB:Z` (cell barcode) and `UB:Z` (UMI) tags in each header. The catalog-only run on this dataset produces about **39,300 FASTQ records**. The run takes **~20 seconds** on a modern desktop (Apple M2 Max, `-t 4`).
 
 The `sctagger` layout carries a default whitelist, so this corrects against the full 10x list. On your own data you usually want to **discover the barcodes actually present first** — run `rad scan-wl` (see [`test_data/README.md`](../test_data/README.md)), or add `-A/--auto-wl` to the `demux` line to fold that scan into a single command. (By default `UB:Z` is reverse-complemented on reverse reads so it matches `CB:Z`'s orientation; `--no-umi-rc` keeps UMIs exactly as extracted.)
 
