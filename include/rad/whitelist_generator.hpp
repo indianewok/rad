@@ -347,57 +347,30 @@ static int compute_max_edit_distance(size_t adapter_len, double max_edit_distanc
 }
 
 static inline bool barcode_bounds(
-    std::string_view sequence, int adapter_start, int adapter_end,
+    std::string_view sequence, int adapter_seq_pos, int adapter_seq_len,
     int bc_length, int m_left, int m_right, bool is_rc,
     int& start_pos, int& end_pos) {
-    if (adapter_start < 0 || adapter_end < adapter_start || bc_length <= 0 ||
-        m_left < 0 || m_right < 0 ||
-        sequence.length() >
-            static_cast<size_t>(std::numeric_limits<int>::max())) {
-        return false;
-    }
-    const int64_t sequence_length =
-        static_cast<int64_t>(sequence.length());
-    if (adapter_end > sequence_length) {
-        return false;
-    }
-
-    // `left_margin` is the gap between the adapter and the extracted window;
-    // `right_margin` extends that window away from the adapter.  Do not clamp
-    // either read boundary: a scan result must contain the complete requested
-    // barcode (and the complete optional right-margin extension).
-    const int64_t extraction_length =
-        static_cast<int64_t>(bc_length) + m_right;
-    int64_t start = 0;
-    int64_t end = 0;
     if (is_rc) {
-        // Mirrored forward window in the original read: skip left-margin
-        // bases immediately upstream of the reverse-complement adapter, then
-        // extend farther upstream by barcode_length + right_margin.
-        end = static_cast<int64_t>(adapter_start) - m_left;
-        start = end - extraction_length;
+        // For reverse complement, extract before the adapter_seq
+        start_pos = std::max(0, adapter_seq_pos - m_right - bc_length);
+        end_pos = std::min((int)sequence.length(), adapter_seq_pos - m_right);
     } else {
-        start = static_cast<int64_t>(adapter_end) + m_left;
-        end = start + extraction_length;
+        // For forward, extract after the adapter_seq
+        start_pos = std::max(0, adapter_seq_pos + adapter_seq_len + m_left);
+        end_pos = std::min((int)sequence.length(), start_pos + bc_length + m_right);
     }
-    if (start < 0 || end < 0 || start >= end || end > sequence_length ||
-        start > std::numeric_limits<int>::max() ||
-        end > std::numeric_limits<int>::max()) {
-        return false;
-    }
-    start_pos = static_cast<int>(start);
-    end_pos = static_cast<int>(end);
-    return true;
+    return start_pos < end_pos && start_pos >= 0 &&
+           end_pos <= static_cast<int>(sequence.length());
 }
 
-// Extract a barcode relative to the matched adapter interval [start, end).
+// Extract barcode sequence given adapter_seq position.
 std::string extract_barcode(
-    const std::string& sequence, int adapter_start, int adapter_end,
+    const std::string& sequence, int adapter_seq_pos, int adapter_seq_len,
     int bc_length, int m_left, int m_right, bool is_rc) {
     int start_pos = 0;
     int end_pos = 0;
     if (!barcode_bounds(
-            sequence, adapter_start, adapter_end, bc_length,
+            sequence, adapter_seq_pos, adapter_seq_len, bc_length,
             m_left, m_right, is_rc, start_pos, end_pos)) {
         return "";
     }
@@ -414,13 +387,13 @@ std::string extract_barcode(
 // still contribute to total_extractions even though they cannot match the
 // compact reference.
 static inline bool extract_packed_barcode(
-    std::string_view sequence, int adapter_start, int adapter_end,
+    std::string_view sequence, int adapter_seq_pos, int adapter_seq_len,
     int bc_length, int m_left, int m_right, bool is_rc,
     packed_scan_barcode& packed, bool& extracted) {
     int start_pos = 0;
     int end_pos = 0;
     extracted = barcode_bounds(
-        sequence, adapter_start, adapter_end, bc_length,
+        sequence, adapter_seq_pos, adapter_seq_len, bc_length,
         m_left, m_right, is_rc, start_pos, end_pos);
     if (!extracted || end_pos - start_pos > 31) {
         return false;
@@ -464,8 +437,7 @@ struct read_chunk {
 };
 
 struct adapter_match {
-    int start;
-    int end;
+    int position;
     bool is_rc;
     std::string masked_barcode;
 };
@@ -519,19 +491,6 @@ static inline std::optional<std::string> extract_masked_barcode_alignment(
     std::string barcode;
     barcode.reserve(capture_length);
 
-    // Edlib can place an equally optimal one-base gap anywhere within a
-    // repeated literal run. Treat every equivalent position as a boundary:
-    // otherwise the forward and reverse alignments can report different
-    // captures for the same molecule.
-    auto gap_touches_capture = [&](size_t position, char base, bool deleted_query) {
-        size_t first = position;
-        size_t last = position + (deleted_query ? 1 : 0);
-        while (first > 0 && pattern[first - 1] == base) --first;
-        while (last < pattern.size() && pattern[last] == base) ++last;
-        return (first > 0 && pattern[first - 1] == 'N') ||
-               (last < pattern.size() && pattern[last] == 'N');
-    };
-
     for (int i = 0; i < result.alignmentLength; ++i) {
         const unsigned char operation = result.alignment[i];
         if (operation == EDLIB_EDOP_MATCH ||
@@ -550,12 +509,10 @@ static inline std::optional<std::string> extract_masked_barcode_alignment(
             ++query_position;
             ++target_position;
         } else if (operation == EDLIB_EDOP_INSERT) {
-            // A deleted pattern base at a capture boundary can shift a
-            // literal base into the reported barcode. Reject adjacent gaps
-            // in either direction, as for extra target bases below.
+            // This query position has no target base. A capture base must never
+            // be silently shortened by a gap.
             if (query_position >= pattern.size() ||
-                pattern[query_position] == 'N' ||
-                gap_touches_capture(query_position, pattern[query_position], true)) {
+                pattern[query_position] == 'N') {
                 return std::nullopt;
             }
             ++query_position;
@@ -563,8 +520,11 @@ static inline std::optional<std::string> extract_masked_barcode_alignment(
             // An extra target base next to a captured block makes the capture
             // boundary ambiguous. Indels wholly within literal/search-only
             // sequence remain valid.
-            const bool touches_capture = target_position < sequence.size() &&
-                gap_touches_capture(query_position, sequence[target_position], false);
+            const bool touches_capture =
+                (query_position < pattern.size() &&
+                 pattern[query_position] == 'N') ||
+                (query_position > 0 &&
+                 pattern[query_position - 1] == 'N');
             if (touches_capture || target_position >= sequence.size()) {
                 return std::nullopt;
             }
@@ -670,13 +630,13 @@ static inline std::optional<adapter_match> find_adapter_match(
 
     auto direct_match = [&](size_t position, const std::string& pattern,
                             bool is_rc) -> std::optional<adapter_match> {
-        if (position > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-            pattern.size() > static_cast<size_t>(std::numeric_limits<int>::max()) - position) {
+        if (position > static_cast<size_t>(
+                           std::numeric_limits<int>::max())) {
             return std::nullopt;
         }
         if (!capture_masked_bases) {
             return adapter_match{
-                static_cast<int>(position), static_cast<int>(position + pattern.size()), is_rc, ""};
+                static_cast<int>(position), is_rc, ""};
         }
         auto barcode = extract_masked_barcode_exact(
             sequence, pattern, position, is_rc);
@@ -684,7 +644,7 @@ static inline std::optional<adapter_match> find_adapter_match(
             return std::nullopt;
         }
         return adapter_match{
-            static_cast<int>(position), static_cast<int>(position + pattern.size()), is_rc, std::move(*barcode)};
+            static_cast<int>(position), is_rc, std::move(*barcode)};
     };
 
     // Exact hits are globally optimal. Check both orientations before fuzzy
@@ -726,20 +686,16 @@ static inline std::optional<adapter_match> find_adapter_match(
         const int edit_distance = result.editDistance;
         if (result.status == EDLIB_STATUS_OK &&
             result.numLocations > 0 &&
-            result.startLocations != nullptr && result.endLocations != nullptr &&
-            result.startLocations[0] >= 0 &&
-            result.endLocations[0] >= result.startLocations[0] &&
-            result.endLocations[0] < std::numeric_limits<int>::max()) {
-            const int start = result.startLocations[0];
-            const int end = result.endLocations[0] + 1;
+            result.startLocations != nullptr) {
+            const int position = result.startLocations[0];
             if (!capture_masked_bases) {
-                match = adapter_match{start, end, is_rc, ""};
+                match = adapter_match{position, is_rc, ""};
             } else {
                 auto barcode = extract_masked_barcode_alignment(
                     sequence, original_pattern, result, is_rc);
                 if (barcode) {
                     match = adapter_match{
-                        start, end, is_rc, std::move(*barcode)};
+                        position, is_rc, std::move(*barcode)};
                 }
             }
         }
@@ -857,7 +813,9 @@ std::vector<std::string> process_read_chunk(const std::vector<read_chunk>& chunk
             std::string barcode = capture_masked_bases
                 ? match->masked_barcode
                 : extract_barcode(
-                      read.sequence, match->start, match->end,
+                      read.sequence, match->position,
+                      match->is_rc ? adapter_seq_rc.length()
+                                   : adapter_seq.length(),
                       bc_length, m_left, m_right, match->is_rc);
             if (!barcode.empty()) {
                 thread_sequences.push_back(std::move(barcode));
@@ -949,7 +907,9 @@ static packed_chunk_result process_read_chunk_packed(
                     match->masked_barcode, packed);
             } else {
                 packable = extract_packed_barcode(
-                    sequence, match->start, match->end,
+                    sequence, match->position,
+                    match->is_rc ? adapter_seq_rc.length()
+                                 : adapter_seq.length(),
                     bc_length, m_left, m_right, match->is_rc,
                     packed, extracted);
             }
@@ -1110,7 +1070,9 @@ barcode_count_result process_fastq(const std::string& input_path,
                         match->masked_barcode, packed);
                 } else {
                     packable = extract_packed_barcode(
-                        *sequence, match->start, match->end,
+                        *sequence, match->position,
+                        match->is_rc ? adapter_seq_rc.length()
+                                     : adapter_seq.length(),
                         bc_length, m_left, m_right, match->is_rc,
                         packed, extracted);
                 }

@@ -36,14 +36,11 @@ Explicitly unresolved coordinates take precedence over
 returned segment list. The ordinary HMM abstention policy otherwise remains
 unchanged. `--concat-hmm` remains opt-in.
 
-RAD calibrates the HMM after adapter calibration finishes pruning the layout.
-Position-map caches preserve the parameters for implicit mirrored anchors even
-when those anchors have no positional rows.
-
-`rad demux` loads the supplied whitelist in full. Explicit `--kit` or
-`--global-whitelist` and `--custom-whitelist` options set each catalog's role
-regardless of size and stream entries into the resident tables. Layout-defined
-catalogs retain size-based role classification.
+`rad demux` loads the supplied whitelist in full. Single-catalog imports stream
+parsed rows into resident storage after bounded role classification. Dual-catalog
+imports consume their staging sets during population, avoiding a second complete
+retained copy. These loading changes preserve barcode identities, true/global
+whitelist roles and the existing correction policy.
 
 The distinction between `-m` runtime mutation lookup and `-M` whitelist setup is
 unchanged.

@@ -1,6 +1,4 @@
 #include "rad/rad_headers.h"
-#include <cstdlib>
-#include <filesystem>
 #include <iostream>
 #include <stdexcept>
 
@@ -47,42 +45,6 @@ read_streaming::sequence read(const std::string& id, const std::string& seq) {
     std::string qual;
     for (size_t i = 0; i < seq.size(); ++i) qual += char('!' + i % 60);
     return {id, "original comment", seq, qual, true};
-}
-
-void mirrored_parameter_cache() {
-    char directory[] = "/tmp/rad-hmm-cache-XXXXXX";
-    require(mkdtemp(directory) != nullptr, "Cannot create HMM cache fixture directory");
-    const std::string prefix = std::string(directory) + "/cache";
-    try {
-        ReadLayout layout;
-        layout.prep_new_layout(std::string(RAD_SOURCE_DIR) +
-            "/resources/read_layout/nanopore_bulk_rapid_bc_read_layout.csv", false);
-        layout.by_direction().erase("reverse");
-        layout.generate_position_mapping();
-        const auto model = concat_hmm::Model::build(layout.to_concat_layout_spec());
-        layout.concat_params = model.export_params();
-        bool has_mirrored_rows = false;
-        for (const auto& row : layout.concat_params.cells)
-            has_mirrored_rows |= layout.by_id().find(row.first) == layout.by_id().end();
-        require(has_mirrored_rows, "Cache fixture has no implicit mirrored parameters");
-        layout.write_to_csv(prefix, "pos_map");
-        ReadLayout restored;
-        restored.layout = layout.layout;
-        restored.sequencing_type = layout.sequencing_type;
-        restored.import_position_map(prefix + "_position_map.csv", false);
-        require(restored.concat_params.cells == layout.concat_params.cells,
-                "Position-map cache discarded or changed mirrored HMM emissions");
-        require(restored.layout.size() == layout.layout.size(),
-                "Parameter-only cache rows created layout elements");
-        const auto cached_model = concat_hmm::Model::build(restored.to_concat_layout_spec(), &restored.concat_params);
-        require(cached_model.param_warnings.empty(), "Roundtrip rejected cached HMM parameters");
-        require(cached_model.export_params().cells == layout.concat_params.cells,
-                "Cached model did not restore all mirrored HMM parameters");
-    } catch (...) {
-        std::filesystem::remove_all(directory);
-        throw;
-    }
-    std::filesystem::remove_all(directory);
 }
 
 void tests() {
@@ -184,6 +146,6 @@ void tests() {
 } // namespace
 
 int main() {
-    try { tests(); mirrored_parameter_cache(); std::cout << "concat_hmm router regression tests passed\n"; return 0; }
+    try { tests(); std::cout << "concat_hmm router regression tests passed\n"; return 0; }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

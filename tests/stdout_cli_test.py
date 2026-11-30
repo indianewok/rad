@@ -174,13 +174,6 @@ def main():
         require(b"[main]" in streamed.stderr, "streaming diagnostics did not reach stderr")
         no_stream_artifacts(folder)
 
-        alternate = root / "alternate.txt"
-        alternate.write_text("ACCTGCAAGATCCGCAGGGACCTAT\n")
-        for flag in ("--global-whitelist", "--custom-whitelist"):
-            folder, result = run(flag[2:], ["--stdout", flag, str(alternate), "-M", "0", "-m", "0"])
-            require(result.stdout == b"", flag + " fell back to the layout's whitelist")
-            no_stream_artifacts(folder)
-
         for name, extra in [("verbose", ["-v"]), ("max_verbose", ["-D"]),
                             ("write_debug", ["--write-dbg"]),
                             ("all_debug", ["-D", "--write-dbg"])]:

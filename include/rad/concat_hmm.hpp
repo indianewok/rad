@@ -4890,18 +4890,11 @@ namespace detail {
 inline std::string row_or(const Model& M, const char* klass, char dir, const char* canon) {
     for (auto& e : M.spec.elements)
         if (lower(e.klass) == klass && e.direction == dir) return e.id;
-    // A one-strand layout still has a mirrored decoder. Store its reverse
-    // tables on an existing row, in their distinct hmm_* columns, so the
-    // position-map writer does not silently discard synthetic rc_* rows.
-    for (auto& e : M.spec.elements)
-        if (lower(e.klass) == klass) return e.id;
     return canon;
 }
 inline std::string insert_row(const Model& M, char dir, const char* canon) {
     for (auto& e : M.spec.elements)
         if (is_insert_elem(e) && e.direction == dir) return e.id;
-    for (auto& e : M.spec.elements)
-        if (is_insert_elem(e)) return e.id;
     return canon;
 }
 // Packs the tight tables of `row` that differ from the prior (max |log ratio| > 0.05) as [count, then per table:
