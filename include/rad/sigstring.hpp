@@ -2147,7 +2147,7 @@ struct concat_piece_plan {
  * @param sequence_id Identifier for the sequencing read
  * @param sequence_length Length of the sequencing read
  * @param read_type Type of read (forward, reverse, concatenate)
- * @param additional_info Additional information about the read
+ * @param additional_info Layout label or strand filtering diagnostic for the sigstring
  */
 class SigString {
     SigElement sig_elements;
@@ -2155,6 +2155,8 @@ class SigString {
     int sequence_length;
     std::string read_type;
     std::string additional_info;
+    // Filtering can replace additional_info with the opposite strand's failure reason.
+    bool bulk_layout;
     bool from_concatemer = false;
     // --concat-hmm only; the defaults are inert on every other path
     uint8_t hmm_fold_edges = 0;   // bit0 child starts at a fold-back cut, bit1 ends at one
@@ -2178,11 +2180,12 @@ public:
         std::string id = "", 
         int length = 0, 
         std::string type = "undefined", 
-        std::string info = ""
+        const std::string& sequencing_type = ""
     ) : sequence_id(std::move(id)),
           sequence_length(length),
           read_type(std::move(type)),
-          additional_info(std::move(info)) {}
+          additional_info(sequencing_type),
+          bulk_layout(sequencing_type == "bulk") {}
 
     // Metadata accessors
     const std::string& id() const { 
@@ -5234,7 +5237,6 @@ public:
     std::pair<int, int> concat_hmm_pending_records() const {
         if (read_type == "skipped" || read_type == "filtered") return {0, 0};
         std::pair<int, int> out{0, 0};
-        const bool bulk = additional_info == "bulk";
         for (const char* dir : {"forward", "reverse"}) {
             if (read_type != "concatenate" && read_type != dir) continue;
             bool has_bc = false, has_read = false;
@@ -5242,9 +5244,8 @@ public:
                 if (!elem.seq.has_value() || elem.direction != dir) continue;
                 if (elem.global_class == "barcode") has_bc = true;
                 else if (elem.global_class == "read" && !elem.seq->empty()) has_read = true;
-                else if (bulk && elem.type == "static" && elem.original_seq.has_value()) has_bc = true;
             }
-            if ((has_bc || bulk) && has_read) (std::string(dir) == "forward" ? out.first : out.second) += 1;
+            if ((has_bc || bulk_layout) && has_read) (std::string(dir) == "forward" ? out.first : out.second) += 1;
         }
         return out;
     }
@@ -6854,7 +6855,7 @@ public:
             }
 
             // In bulk mode with no barcodes, use N-masked regions from static elements as barcodes
-            if (bc_map.empty() && additional_info == "bulk") {
+            if (bc_map.empty() && bulk_layout) {
                 for (const auto& elem : sig_elements) {
                     if (elem.type != "static" || elem.direction != dir) {
                         continue;
@@ -6872,7 +6873,7 @@ public:
                 }
             }
 
-            if ((bc_map.empty() && additional_info != "bulk") || read_seq.empty()) {
+            if (read_seq.empty() || (bc_map.empty() && !bulk_layout)) {
                 continue;
             }
             
@@ -6935,152 +6936,11 @@ public:
         return records_written;
     }
 
-/** 
- * @brief convert SigString to a fastqa text representation
- * @return `std::string` fastqa representation
- * 
- * @brief This does all of the things that to_fastqa_append does, but instead of appending to a buffer,
- * it constructs and returns a new string containing the fastqa representation of the SigString. This is
- * an older, less efficient version of the writing process that's used in other contexts where we needed the string.
-*/
+    // Debug output uses the same record selection and formatting as the buffered writer.
     std::string to_fastqa(bool rc_umi = true) const {
-        std::vector<std::string> dirs;
-        if(read_type == "skipped"){
-            return ""; // Skip if read type is "skipped"
-        }
-        if (read_type == "concatenate") {
-            dirs = {
-                "forward",
-                "reverse"
-            };
-        } else {
-            dirs = {
-                read_type
-            };
-        }
-        std::string all_records;
-        for (const auto& dir : dirs) {
-            std::vector<std::string> bc_keys;
-            std::unordered_map<std::string, std::string> bc_map;
-            std::unordered_map<std::string, std::string> bc_dir;
-            std::unordered_map<std::string, std::string> cr_map;
-            std::string umi, read_seq, read_qual;
-            
-            // First pass: collect all elements for this direction
-            for (const auto& elem : sig_elements) {
-                if (!elem.seq.has_value()) continue;
-                if (elem.direction != dir) continue;
-                if (elem.global_class == "barcode") {
-                    if (elem.write.has_value() && !elem.write.value()) {
-                        continue; // Skip barcodes explicitly marked not to write
-                    }
-                    auto key = seq_utils::remove_rc(elem.class_id);
-                    bool is_fwd = (dir == "forward");
-                    if (bc_map.find(key) == bc_map.end()) {
-                        bc_keys.push_back(key);
-                        bc_map[key] = elem.seq.value();
-                        bc_dir[key] = dir;
-                        if (elem.original_seq.has_value()) {
-                            cr_map[key] = elem.original_seq.value();
-                        }
-                    } else if (is_fwd && bc_dir[key] == "reverse") {
-                        bc_map[key] = elem.seq.value();
-                        bc_dir[key] = dir;
-                        if (elem.original_seq.has_value()) {
-                            cr_map[key] = elem.original_seq.value();
-                        }
-                    }
-                    continue;
-                }
-                if (elem.global_class == "umi") {
-                    if (elem.seq.has_value()) {
-                        // Match to_fastqa_append: flip minus-strand (reverse) UMIs
-                        // back to plus-strand so UB:Z and CB:Z share an orientation.
-                        umi = (rc_umi && dir == "reverse")
-                                  ? seq_utils::revcomp(elem.seq.value())
-                                  : elem.seq.value();
-                    }
-                    continue;
-                }
-                if (elem.global_class == "read") {
-                    read_seq = elem.seq.value();
-                    if (elem.qual.has_value()) {
-                        read_qual = elem.qual.value();
-                    }
-                    continue;
-                }
-                if (elem.global_class == "poly_tail" || elem.global_class == "start" || elem.global_class == "stop") {
-                    continue;
-                }
-            }
-
-            // In bulk mode with no barcodes, use N-masked regions from static elements as barcodes
-            if (bc_map.empty() && additional_info == "bulk") {
-                for (const auto& elem : sig_elements) {
-                    if (elem.type != "static" || elem.direction != dir) {
-                        continue;
-                    }
-                    // Static elements with original_seq have N-masked regions extracted
-                    if (elem.original_seq.has_value() && elem.seq.has_value()) {
-                        auto key = seq_utils::remove_rc(elem.class_id);
-                        if (bc_map.find(key) == bc_map.end()) {
-                            bc_keys.push_back(key);
-                            bc_map[key] = elem.seq.value();  // N-masked region(s)
-                            bc_dir[key] = dir;
-                            cr_map[key] = elem.original_seq.value();  // Full aligned sequence
-                        }
-                    }
-                }
-            }
-
-            // Check if we have essential components - skip this direction if not
-            if ((bc_map.empty() && additional_info != "bulk") || read_seq.empty()) {
-                continue; // Skip this direction if either barcode or read are empty
-            }
-
-            std::string cb_tag, cr_tag;
-            for (size_t i = 0; i < bc_keys.size(); ++i) {
-                const auto& key = bc_keys[i];
-                if (i) {
-                    cb_tag += '-';
-                    if (!cr_tag.empty()) cr_tag += '-';
-                }
-                cb_tag += bc_map[key];
-                if (cr_map.find(key) != cr_map.end()) {
-                    cr_tag += cr_map[key];
-                }
-            }
-            bool is_fastq = !read_qual.empty();
-            bool is_concatenate = from_concatemer || (read_type == "concatenate");
-            bool is_forward = (dir == "forward");
-            std::stringstream ss;
-            //generating modified sequence id
-            ss << (is_fastq ? '@' : '>') << sequence_id << (is_forward ? "-F" : "-R") << (is_concatenate ? "-CT" : "");
-            //adding barcode tag
-            if (!cb_tag.empty()) ss << "\tCB:Z:" << cb_tag;
-            //adding corrected read tag for SAM
-            //added a fix here so that it's left empty for reverse complement fixes as well, otherwise RCs show up and it's annoying to parse later
-            if (!cr_tag.empty() && (cb_tag != cr_tag && seq_utils::revcomp(cb_tag) != cr_tag)) {
-                ss << "\tCR:Z:" << cr_tag;
-            } else {
-                // Ensure CR tag is present even if empty
-                ss << "\tCR:Z:";
-            }
-            //adding transcript tag for SAM
-            if (!umi.empty()) ss << "\tUB:Z:" << umi;
-            if (!hmm_boundary_note.empty()) ss << "\tHB:Z:" << hmm_boundary_note;
-            if(is_forward){
-                ss << "\tTS:A:+";
-            } else {
-                ss << "\tTS:A:-";
-            }
-            ss << "\n" << read_seq << "\n";
-            if (is_fastq) {
-                ss << "+\n" << read_qual << "\n";
-            }
-            all_records += ss.str();
-        }
-        return all_records;
+        std::string records;
+        to_fastqa_append(records, rc_umi);
+        return records;
     }
 
 /**

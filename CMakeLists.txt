@@ -133,6 +133,9 @@ if(BUILD_TESTING)
     set_tests_properties(output_stream PROPERTIES TIMEOUT 30)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME bulk_fastq
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/bulk_fastq_test.py
+                    $<TARGET_FILE:rad>)
         add_test(NAME stdout_cli
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/stdout_cli_test.py
                     $<TARGET_FILE:rad>)
