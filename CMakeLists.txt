@@ -110,6 +110,16 @@ target_link_libraries(rad_config PRIVATE rad_lib)
 target_link_libraries(generate_whitelist PRIVATE rad_lib)
 target_link_libraries(discover_layout PRIVATE rad_lib)
 
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME bulk_fastq
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/bulk_fastq_test.py
+                    $<TARGET_FILE:rad>)
+    endif()
+endif()
+
 # Keep the bundled layout resources and their registered kit paths in sync.
 # This target is part of the default build so a chemistry-length regression
 # (for example, restoring a 10 bp UMI to the 10x 3' v3 layout) fails loudly.
