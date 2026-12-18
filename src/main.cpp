@@ -1705,7 +1705,7 @@ public:
       }
       struct sigaction ignore {};
       ignore.sa_handler = SIG_IGN;
-      ::sigemptyset(&ignore.sa_mask);
+      sigemptyset(&ignore.sa_mask);
       if (::sigaction(SIGPIPE, &ignore, &old_sigpipe_) != 0)
         throw std::system_error(errno, std::generic_category(), "configure stdout pipe handling");
       sigpipe_changed_ = true;
